@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon Support</title>
+<style>
+  :root { --bg:#f4f6fb; --card:#fff; --ink:#1b2333; --muted:#667085; --brand:#1a56db; --user:#1a56db; --line:#e4e7ec; --bad:#b42318; --ok:#067647; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0; } header span { color:var(--muted); font-size:13px; }
+  main { max-width:760px; margin:20px auto; padding:0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:10px 0 4px; }
+  input, select { width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:8px; font:inherit; }
+  button { font:inherit; border:0; border-radius:8px; padding:9px 16px; background:var(--brand); color:#fff; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--brand); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:default; }
+  #log { height:56vh; overflow-y:auto; display:flex; flex-direction:column; gap:10px; padding:4px 2px 12px; }
+  .msg { max-width:82%; padding:9px 13px; border-radius:14px; white-space:pre-wrap; word-wrap:break-word; }
+  .msg.user { align-self:flex-end; background:var(--user); color:#fff; border-bottom-right-radius:4px; }
+  .msg.bot { align-self:flex-start; background:#eef2f9; border-bottom-left-radius:4px; }
+  .tools { align-self:flex-start; margin:-6px 0 0 4px; font-size:12px; color:var(--muted); }
+  .chip { display:inline-block; padding:1px 8px; margin-right:4px; border:1px solid var(--line); border-radius:99px; background:#fff; }
+  .chip.ok::before { content:"✓ "; color:var(--ok); } .chip.fail::before { content:"✗ "; color:var(--bad); }
+  .banner { align-self:stretch; text-align:center; font-size:13px; padding:7px; border-radius:8px; background:#fff4e5; color:#93370d; border:1px solid #fedf89; }
+  .typing { color:var(--muted); font-style:italic; }
+  form.send { display:flex; gap:8px; margin-top:6px; } form.send input { flex:1; }
+  .suggest { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 0; }
+  .suggest button { padding:5px 11px; font-size:13px; }
+  #err { color:var(--bad); font-size:13px; min-height:18px; margin-top:8px; }
+  details { border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin:8px 0; }
+  pre { white-space:pre-wrap; font-size:12.5px; margin:8px 0 0; }
+  .hidden { display:none; } .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Beacon Support</h1>
+  <div><span id="who"></span> <button class="ghost hidden" id="logout">Sign out</button></div>
+</header>
+<main>
+  <section class="card" id="login">
+    <h2 style="margin-top:0">Sign in</h2>
+    <form id="loginForm">
+      <label for="cid">Customer ID</label>
+      <input id="cid" value="CUST-001" autocomplete="username" required>
+      <label for="pw">Password</label>
+      <input id="pw" type="password" value="demo-pass" autocomplete="current-password" required>
+      <p style="margin:14px 0 0"><button type="submit">Sign in</button></p>
+      <p style="color:var(--muted);font-size:13px">Demo users: CUST-001, CUST-002 (customers), AGENT-001 (human agent). Password: demo-pass.</p>
+    </form>
+  </section>
+
+  <section class="card hidden" id="chat">
+    <div class="row"><strong>Chat with Beacon</strong><button class="ghost" id="newChat">New conversation</button></div>
+    <div id="log" aria-live="polite"></div>
+    <div class="suggest" id="suggest"></div>
+    <form class="send" id="sendForm">
+      <input id="msg" placeholder="Ask about a transaction, your balance, refunds…" maxlength="2000" autocomplete="off" required>
+      <button type="submit" id="sendBtn">Send</button>
+    </form>
+  </section>
+
+  <section class="hidden" id="agent">
+    <div class="card">
+      <div class="row"><strong>Escalation queue</strong><button class="ghost" id="refresh">Refresh</button></div>
+      <div id="escalations"></div>
+    </div>
+    <div class="card" style="margin-top:14px"><strong>Metrics</strong><pre id="metrics"></pre></div>
+  </section>
+  <div id="err" role="alert"></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = null, conversationId = null, role = null;
+
+const SUGGESTIONS = ["I was charged twice at Acme Electronics", "What is my account balance?",
+  "How long do refunds take?", "What happened with TXN-12347?", "I want to talk to a human"];
+
+function show(view) {
+  for (const id of ["login", "chat", "agent"]) $(id).classList.toggle("hidden", id !== view);
+  $("logout").classList.toggle("hidden", view === "login");
+}
+const setErr = (t) => { $("err").textContent = t || ""; };
+
+async function api(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) };
+  const res = await fetch(path, { ...options, headers });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 401 && token) { signOut("Your session expired. Please sign in again."); throw new Error("expired"); }
+  if (!res.ok) throw new Error(typeof body.detail === "string" ? body.detail : "Request failed (" + res.status + ")");
+  return body;
+}
+
+function signOut(message) {
+  token = conversationId = role = null; $("who").textContent = ""; $("log").replaceChildren();
+  show("login"); setErr(message);
+}
+
+function addMsg(text, cls) { // textContent only: model output is never interpreted as HTML
+  const el = document.createElement("div"); el.className = "msg " + cls; el.textContent = text;
+  $("log").appendChild(el); $("log").scrollTop = $("log").scrollHeight; return el;
+}
+function addTools(calls) {
+  if (!calls.length) return;
+  const el = document.createElement("div"); el.className = "tools";
+  for (const c of calls) { const s = document.createElement("span"); s.className = "chip " + (c.ok ? "ok" : "fail"); s.textContent = c.tool; el.appendChild(s); }
+  $("log").appendChild(el);
+}
+function addBanner(text) {
+  const el = document.createElement("div"); el.className = "banner"; el.textContent = text; $("log").appendChild(el);
+}
+
+$("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault(); setErr("");
+  try {
+    const data = await api("/auth/login", { method: "POST", body: JSON.stringify({ customer_id: $("cid").value.trim(), password: $("pw").value }) });
+    token = data.access_token;
+    const claims = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))); // display only; the server enforces roles
+    role = claims.role; $("who").textContent = (claims.name || claims.sub) + " (" + role + ")";
+    if (role === "agent") { show("agent"); loadAgentView(); } else { show("chat"); startChat(); }
+  } catch (err) { setErr(err.message); }
+});
+
+function startChat() {
+  conversationId = null; $("log").replaceChildren();
+  addMsg("Hi, I'm Beacon. I can look up your transactions and account, answer policy questions, or hand you to a human.", "bot");
+}
+$("newChat").addEventListener("click", startChat);
+$("logout").addEventListener("click", () => signOut(""));
+
+for (const text of SUGGESTIONS) {
+  const b = document.createElement("button"); b.className = "ghost"; b.type = "button"; b.textContent = text;
+  b.addEventListener("click", () => { $("msg").value = text; $("sendForm").requestSubmit(); });
+  $("suggest").appendChild(b);
+}
+
+$("sendForm").addEventListener("submit", async (e) => {
+  e.preventDefault(); setErr("");
+  const text = $("msg").value.trim(); if (!text) return;
+  $("msg").value = ""; $("sendBtn").disabled = true; addMsg(text, "user");
+  const typing = addMsg("Beacon is thinking…", "bot typing");
+  try {
+    const r = await api("/chat", { method: "POST", body: JSON.stringify({ message: text, conversation_id: conversationId }) });
+    conversationId = r.conversation_id; typing.remove();
+    addMsg(r.reply, "bot"); addTools(r.tool_calls);
+    if (r.outcome === "escalated") addBanner("This conversation has been handed to a human agent.");
+  } catch (err) { typing.remove(); if (err.message !== "expired") setErr(err.message); }
+  finally { $("sendBtn").disabled = false; $("msg").focus(); }
+});
+
+async function loadAgentView() {
+  setErr("");
+  try {
+    const [esc, metrics] = await Promise.all([api("/escalations"), api("/metrics")]);
+    const box = $("escalations"); box.replaceChildren();
+    if (!esc.length) box.textContent = "No escalations yet.";
+    for (const e of esc) {
+      const d = document.createElement("details"), s = document.createElement("summary"), pre = document.createElement("pre");
+      s.textContent = e.id + " · " + e.customer_id + " · " + e.status + " · " + e.reason; pre.textContent = e.summary;
+      d.append(s, pre); box.appendChild(d);
+    }
+    $("metrics").textContent = JSON.stringify(metrics, null, 2);
+  } catch (err) { if (err.message !== "expired") setErr(err.message); }
+}
+$("refresh").addEventListener("click", loadAgentView);
+</script>
+</body>
+</html>

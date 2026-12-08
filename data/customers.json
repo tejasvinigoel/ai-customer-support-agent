@@ -1,0 +1,55 @@
+{
+  "customers": [
+    {
+      "customer_id": "CUST-001",
+      "name": "Asha Verma",
+      "email": "asha.verma@example.com",
+      "password": "demo-pass",
+      "role": "customer",
+      "tier": "gold",
+      "account": {"type": "Checking", "balance": "2450.75", "currency": "USD"},
+      "cards": [
+        {"card_id": "CARD-1001", "last4": "4242", "type": "debit", "status": "active"},
+        {"card_id": "CARD-1002", "last4": "1881", "type": "credit", "status": "active"}
+      ],
+      "transactions": [
+        {"id": "TXN-12345", "merchant": "Acme Electronics", "amount": "129.99", "status": "settled", "days_ago": 2,
+         "note": "Posted to account"},
+        {"id": "TXN-12346", "merchant": "Acme Electronics", "amount": "129.99", "status": "pending", "days_ago": 2,
+         "note": "Authorization hold, not yet settled"},
+        {"id": "TXN-12347", "merchant": "Metro Transit", "amount": "35.00", "status": "failed", "days_ago": 3,
+         "note": "Issuer declined: temporary processing error. No money was taken."},
+        {"id": "TXN-12348", "merchant": "Bright Apparel", "amount": "89.00", "status": "refund_pending", "days_ago": 12,
+         "note": "Refund initiated 4 days ago"},
+        {"id": "TXN-12349", "merchant": "Corner Coffee", "amount": "4.50", "status": "settled", "days_ago": 1,
+         "note": "Posted to account"},
+        {"id": "TXN-12350", "merchant": "Hotel Berlin", "amount": "412.00", "status": "settled", "days_ago": 20,
+         "note": "Includes foreign transaction fee of 12.36"}
+      ]
+    },
+    {
+      "customer_id": "CUST-002",
+      "name": "Ben Carter",
+      "email": "ben.carter@example.com",
+      "password": "demo-pass",
+      "role": "customer",
+      "tier": "standard",
+      "account": {"type": "Savings", "balance": "980.10", "currency": "USD"},
+      "cards": [{"card_id": "CARD-2001", "last4": "9999", "type": "debit", "status": "active"}],
+      "transactions": [
+        {"id": "TXN-22001", "merchant": "Bookworm", "amount": "22.00", "status": "settled", "days_ago": 4,
+         "note": "Posted to account"},
+        {"id": "TXN-22002", "merchant": "Skyline Airlines", "amount": "540.00", "status": "settled", "days_ago": 9,
+         "note": "Posted to account"}
+      ]
+    },
+    {
+      "customer_id": "AGENT-001",
+      "name": "Support Agent",
+      "email": "agent@helix.example.com",
+      "password": "demo-pass",
+      "role": "agent",
+      "tier": "staff"
+    }
+  ]
+}
