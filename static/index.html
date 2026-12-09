@@ -141,15 +141,21 @@ for (const text of SUGGESTIONS) {
 $("sendForm").addEventListener("submit", async (e) => {
   e.preventDefault(); setErr("");
   const text = $("msg").value.trim(); if (!text) return;
-  $("msg").value = ""; $("sendBtn").disabled = true; addMsg(text, "user");
+  $("msg").value = ""; $("sendBtn").disabled = true; $("msg").disabled = true; addMsg(text, "user");
   const typing = addMsg("Beacon is thinking…", "bot typing");
   try {
     const r = await api("/chat", { method: "POST", body: JSON.stringify({ message: text, conversation_id: conversationId }) });
     conversationId = r.conversation_id; typing.remove();
     addMsg(r.reply, "bot"); addTools(r.tool_calls);
     if (r.outcome === "escalated") addBanner("This conversation has been handed to a human agent.");
-  } catch (err) { typing.remove(); if (err.message !== "expired") setErr(err.message); }
-  finally { $("sendBtn").disabled = false; $("msg").focus(); }
+  } catch (err) {
+    typing.remove();
+    if (err.message !== "expired") {
+      addMsg("Your message couldn't be sent. Please try again.", "bot");
+      setErr(err.message);
+    }
+  }
+  finally { $("sendBtn").disabled = false; $("msg").disabled = false; $("msg").focus(); }
 });
 
 async function loadAgentView() {

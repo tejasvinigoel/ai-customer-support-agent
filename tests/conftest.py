@@ -3,7 +3,7 @@ import os
 # Must be set before `app` is imported: app.py builds a default app at import time.
 os.environ["HELIX_DATABASE_URL"] = "sqlite://"
 os.environ["HELIX_ENV"] = "local"
-os.environ["HELIX_GEMINI_API_KEY_FILE"] = ""  # tests must never pick up the real key file
+os.environ["NVIDIA_API_KEY"] = ""  # tests must never use the developer's API key
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,7 +18,7 @@ from config import Settings
 
 
 class ScriptedLLM:
-    """Stands in for Gemini: replays a fixed script and records what the agent sent it."""
+    """Replays a fixed model script and records what the agent sent it."""
 
     def __init__(self, *steps: ModelTurn | Exception):
         self.steps = list(steps)

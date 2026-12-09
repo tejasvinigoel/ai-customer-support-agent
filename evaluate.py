@@ -1,9 +1,9 @@
 """Measure the system and print what actually happened. Nothing here is estimated.
 
-    python evaluate.py                 # retrieval metrics (offline) + agent metrics (needs Gemini access)
+    python evaluate.py                 # retrieval metrics (offline) + agent metrics (needs NVIDIA access)
     python evaluate.py --retrieval-only
 
-Agent metrics call the real model, so they need HELIX_GEMINI_API_KEY (or HELIX_GEMINI_USE_VERTEX=true).
+Agent metrics call the real model, so they need NVIDIA_API_KEY.
 Without credentials that section is reported as NOT RUN rather than filled in.
 """
 import argparse
@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from backend.agent import GeminiClient, SupportAgent
+from backend.agent import NvidiaClient, SupportAgent
 from backend.auth import User, hash_password
 from backend.database import Database
 from backend.knowledge import KnowledgeBase
@@ -47,7 +47,7 @@ def eval_agent(settings: Settings, cases: list[dict], pause_s: float) -> dict:
     db = Database("sqlite://")  # isolated in-memory database
     db.init()
     db.seed(settings.seed_path, hash_password)
-    agent = SupportAgent(GeminiClient(settings), db, KnowledgeBase(settings.kb_path), settings)
+    agent = SupportAgent(NvidiaClient(settings), db, KnowledgeBase(settings.kb_path), settings)
 
     rows, latencies = [], []
     for case in cases:
@@ -74,11 +74,11 @@ def eval_agent(settings: Settings, cases: list[dict], pause_s: float) -> dict:
     ordered = sorted(latencies)
     return {
         "cases": n,
-        "model": settings.gemini_model,
+        "model": settings.nvidia_model,
         "tool_selection_accuracy": round(sum(r["tools_ok"] for r in rows) / n, 3),
         "escalation_accuracy": round(sum(r["escalation_ok"] for r in rows) / n, 3),
         "response_check_pass_rate": round(sum(r["text_ok"] for r in rows) / n, 3),
-        "llm_failure_rate": round(sum(1 for r in rows if r["error"] and "Gemini" in r["error"]) / n, 3),
+        "llm_failure_rate": round(sum(1 for r in rows if r["error"] and "NVIDIA" in r["error"]) / n, 3),
         "tool_call_failure_rate": logged["failure_rate"],
         "tool_calls_logged": logged["total"],
         "latency_ms": {"p50": round(statistics.median(ordered), 1),
@@ -104,9 +104,9 @@ def main() -> int:
     for miss in r["not_ranked_first"]:
         print(f"  not ranked first: {miss['query']!r} expected {miss['expected']!r}, got {miss['got']}")
 
-    configured = settings.gemini_api_key or settings.gemini_use_vertex
+    configured = settings.llm_configured
     if args.retrieval_only or not configured:
-        report["agent"] = "NOT RUN: " + ("--retrieval-only" if args.retrieval_only else "no Gemini credentials configured")
+        report["agent"] = "NOT RUN: " + ("--retrieval-only" if args.retrieval_only else "NVIDIA_API_KEY is not configured")
         print("Agent evaluation:", report["agent"])
     else:
         report["agent"] = eval_agent(settings, data["agent"], args.pause)

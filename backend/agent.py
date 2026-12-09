@@ -1,15 +1,15 @@
-"""The support agent: a bounded Gemini function-calling loop around the tools in tools.py.
+"""The support agent: a bounded NVIDIA NIM function-calling loop around tools.py.
 
 Reliability rules: LLM calls retry with backoff; the loop is capped; repeated tool failures, LLM outages
 and step-limit hits all end in a human hand-off instead of a made-up answer.
 """
 import logging
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from google import genai
-from google.genai import errors, types
+import httpx
 
 from backend.auth import User
 from backend.database import Database
@@ -28,6 +28,7 @@ logger = logging.getLogger("helix.agent")
 class ToolCall:
     name: str
     args: dict[str, Any]
+    id: str | None = None
 
 
 @dataclass
@@ -39,13 +40,13 @@ class UserTurn:
 class ModelTurn:
     text: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
-    raw: Any = None  # provider payload replayed verbatim (keeps Gemini thought signatures intact)
 
 
 @dataclass
 class ToolTurn:
     name: str
     result: dict[str, Any]
+    call_id: str | None = None
 
 
 Turn = UserTurn | ModelTurn | ToolTurn
@@ -59,83 +60,136 @@ class LLM(Protocol):
     def generate(self, system: str, turns: list[Turn], tools: list[dict[str, Any]]) -> ModelTurn: ...
 
 
-class GeminiClient:
-    """Gemini via the google-genai SDK (Developer API key, or Vertex AI with the service account on GCP)."""
+class NvidiaClient:
+    """NVIDIA NIM chat-completions client with server-executed function calls."""
 
     RETRYABLE = {429, 500, 502, 503, 504}
 
-    def __init__(self, settings: Settings, http_client: Any = None):
+    def __init__(self, settings: Settings, http_client: httpx.Client | None = None):
         self._s = settings
-        self._http_client = http_client  # test seam: lets tests capture the exact wire requests
-        self._client: genai.Client | None = None
-
-    def _get_client(self) -> genai.Client:
-        if self._client is None:
-            http = types.HttpOptions(timeout=int(self._s.llm_timeout_s * 1000), httpx_client=self._http_client)
-            if self._s.gemini_use_vertex:
-                self._client = genai.Client(vertexai=True, project=self._s.gcp_project,
-                                            location=self._s.gcp_location, http_options=http)
-            elif self._s.gemini_api_key:
-                self._client = genai.Client(api_key=self._s.gemini_api_key.get_secret_value(), http_options=http)
-            else:
-                raise LLMError("Gemini is not configured (set HELIX_GEMINI_API_KEY or HELIX_GEMINI_USE_VERTEX).")
-        return self._client
+        self._http_client = http_client or httpx.Client(timeout=settings.llm_timeout_s)
 
     @staticmethod
-    def _to_contents(turns: list[Turn]) -> list[types.Content]:
-        contents: list[types.Content] = []
-        for turn in turns:
+    def _to_messages(system: str, turns: list[Turn]) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        pending_calls: list[tuple[str, str]] = []
+        for index, turn in enumerate(turns):
             if isinstance(turn, UserTurn):
-                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=turn.text)]))
+                messages.append({"role": "user", "content": turn.text})
             elif isinstance(turn, ModelTurn):
-                if turn.raw is not None:
-                    contents.append(turn.raw)
-                else:
-                    parts = [types.Part.from_text(text=turn.text)] if turn.text else []
-                    parts += [types.Part.from_function_call(name=c.name, args=c.args) for c in turn.tool_calls]
-                    contents.append(types.Content(role="model", parts=parts))
-            else:  # tool results: all responses to one model turn go into a single user content
-                part = types.Part.from_function_response(name=turn.name, response=turn.result)
-                if contents and contents[-1].role == "user" and contents[-1].parts and \
-                        contents[-1].parts[0].function_response is not None:
-                    contents[-1].parts.append(part)
-                else:
-                    contents.append(types.Content(role="user", parts=[part]))
-        return contents
+                message: dict[str, Any] = {"role": "assistant", "content": turn.text}
+                if turn.tool_calls:
+                    calls = []
+                    for call_index, call in enumerate(turn.tool_calls):
+                        call_id = call.id or f"call_{index}_{call_index}"
+                        pending_calls.append((call.name, call_id))
+                        calls.append({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": call.name, "arguments": json.dumps(call.args)},
+                        })
+                    message["tool_calls"] = calls
+                messages.append(message)
+            else:
+                matching_index = next(
+                    (i for i, (name, _) in enumerate(pending_calls) if name == turn.name),
+                    None,
+                )
+                call_id = turn.call_id
+                if matching_index is not None:
+                    _, pending_id = pending_calls.pop(matching_index)
+                    call_id = call_id or pending_id
+                if not call_id:
+                    raise LLMError("NVIDIA tool response is missing its call ID")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(turn.result),
+                })
+        return messages
 
     def generate(self, system: str, turns: list[Turn], tools: list[dict[str, Any]]) -> ModelTurn:
-        client = self._get_client()
-        config = types.GenerateContentConfig(
-            system_instruction=system,
-            tools=[types.Tool(function_declarations=[
-                types.FunctionDeclaration(name=t["name"], description=t["description"],
-                                          parameters_json_schema=t["parameters"]) for t in tools])],
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),  # we run the tools
-        )
-        contents = self._to_contents(turns)
+        if not self._s.nvidia_api_key:
+            raise LLMError("NVIDIA is not configured (set NVIDIA_API_KEY).")
+
+        payload: dict[str, Any] = {
+            "model": self._s.nvidia_model,
+            "messages": self._to_messages(system, turns),
+        }
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "function": {
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "parameters": tool["parameters"],
+                }}
+                for tool in tools
+            ]
+            payload["tool_choice"] = "auto"
+
+        headers = {
+            "Authorization": f"Bearer {self._s.nvidia_api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+        }
         last: Exception | None = None
         for attempt in range(self._s.llm_max_retries + 1):
             try:
-                resp = client.models.generate_content(model=self._s.gemini_model, contents=contents, config=config)
-                break
-            except errors.APIError as exc:
+                response = self._http_client.post(
+                    f"{self._s.nvidia_base_url.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
+                if response.status_code >= 400:
+                    if response.status_code not in self.RETRYABLE:
+                        raise LLMError(f"NVIDIA API error {response.status_code}")
+                    last = httpx.HTTPStatusError(
+                        f"NVIDIA API error {response.status_code}",
+                        request=response.request,
+                        response=response,
+                    )
+                    logger.warning("NVIDIA call failed", extra={
+                        "attempt": attempt + 1,
+                        "status_code": response.status_code,
+                    })
+                else:
+                    data = response.json()
+                    choices = data.get("choices") or []
+                    if not choices or not isinstance(choices[0].get("message"), dict):
+                        raise LLMError("NVIDIA returned no message")
+                    message = choices[0]["message"]
+                    text = message.get("content")
+                    calls = []
+                    for call in message.get("tool_calls") or []:
+                        function = call.get("function") or {}
+                        try:
+                            args = json.loads(function.get("arguments") or "{}")
+                        except (TypeError, json.JSONDecodeError) as exc:
+                            raise LLMError("NVIDIA returned invalid tool arguments") from exc
+                        if not isinstance(args, dict):
+                            raise LLMError("NVIDIA returned invalid tool arguments")
+                        calls.append(ToolCall(function.get("name", ""), args, call.get("id")))
+                    if not text and not calls:
+                        last = LLMError("NVIDIA returned an empty response")
+                        logger.warning("NVIDIA returned an empty response", extra={
+                            "attempt": attempt + 1,
+                            "finish_reason": choices[0].get("finish_reason"),
+                        })
+                    else:
+                        return ModelTurn(text=text or None, tool_calls=calls)
+            except LLMError:
+                raise
+            except httpx.HTTPError as exc:
                 last = exc
-                if exc.code not in self.RETRYABLE:
-                    raise LLMError(f"Gemini API error {exc.code}") from exc
-            except Exception as exc:  # network errors, timeouts
-                last = exc
-            logger.warning("gemini call failed", extra={"attempt": attempt + 1, "error": type(last).__name__})
+                logger.warning("NVIDIA call failed", extra={
+                    "attempt": attempt + 1,
+                    "error": type(exc).__name__,
+                })
+            except (ValueError, KeyError, TypeError) as exc:
+                raise LLMError("NVIDIA returned an invalid response") from exc
+
             if attempt < self._s.llm_max_retries:
                 time.sleep(self._s.llm_retry_backoff_s * 2**attempt)
-        else:
-            raise LLMError(f"Gemini unavailable after {self._s.llm_max_retries + 1} attempts") from last
-
-        if not resp.candidates or resp.candidates[0].content is None:
-            raise LLMError("Gemini returned no content (possibly blocked)")
-        content = resp.candidates[0].content
-        text = "".join(p.text for p in (content.parts or []) if p.text and not p.thought) or None
-        calls = [ToolCall(c.name, dict(c.args or {})) for c in (resp.function_calls or [])]
-        return ModelTurn(text=text, tool_calls=calls, raw=content)
+        raise LLMError(f"NVIDIA unavailable after {self._s.llm_max_retries + 1} attempts") from last
 
 
 # ---- the agent ---------------------------------------------------------------------------------
@@ -213,7 +267,7 @@ class SupportAgent:
                 result = execute_tool(ctx, call.name, call.args)
                 calls_made.append({"tool": call.name, "ok": result["ok"]})
                 tool_errors += not result["ok"]
-                turns.append(ToolTurn(call.name, result))
+                turns.append(ToolTurn(call.name, result, call.id))
             if tool_errors >= self.s.max_tool_errors:
                 self._escalate(ctx, f"{tool_errors} tool calls failed in one turn")
                 return STEP_LIMIT_MESSAGE, "repeated tool failures"

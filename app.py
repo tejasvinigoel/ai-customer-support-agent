@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, FileResponse, Response
 
-from backend.agent import GeminiClient, LLM, SupportAgent
+from backend.agent import LLM, NvidiaClient, SupportAgent
 from backend.api import router
 from backend.auth import LoginThrottle, hash_password
 from backend.database import Database
@@ -28,7 +28,7 @@ def create_app(settings: Settings | None = None, llm: LLM | None = None) -> Fast
     app.state.settings = settings
     app.state.db = db
     app.state.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_s)
-    app.state.agent = SupportAgent(llm or GeminiClient(settings), db, KnowledgeBase(settings.kb_path), settings)
+    app.state.agent = SupportAgent(llm or NvidiaClient(settings), db, KnowledgeBase(settings.kb_path), settings)
 
     @app.middleware("http")
     async def request_id_middleware(request: Request, call_next):

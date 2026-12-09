@@ -94,12 +94,13 @@ def test_chat_input_limits(make_client):
     assert client.post("/chat", json={"message": "x" * 2001}, headers=h).status_code == 422
 
 
-def test_chat_degrades_to_human_handoff_without_gemini_credentials(settings):
+def test_chat_degrades_to_human_handoff_without_nvidia_credentials(settings):
     from fastapi.testclient import TestClient
 
     from app import create_app
 
-    client = TestClient(create_app(settings))  # real GeminiClient, no key configured
+    settings.nvidia_api_key = None
+    client = TestClient(create_app(settings))
     r = client.post("/chat", json={"message": "hi"}, headers=bearer(client)).json()
     assert r["outcome"] == "escalated"
 

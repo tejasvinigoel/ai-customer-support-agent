@@ -1,8 +1,8 @@
 import pytest
-from google.genai import errors, types
+import httpx
 
 from backend.agent import (
-    ConversationAccessError, GeminiClient, LLMError, ModelTurn, ToolCall, ToolTurn, UserTurn,
+    ConversationAccessError, LLMError, ModelTurn, NvidiaClient, ToolCall, ToolTurn, UserTurn,
 )
 from backend.knowledge import KnowledgeBase
 from backend.prompts import ESCALATED_REPLY, LLM_UNAVAILABLE_MESSAGE
@@ -56,7 +56,7 @@ def test_after_escalation_the_model_is_not_called_again(make_agent, alice):
 
 
 def test_llm_outage_escalates_instead_of_guessing(make_agent, alice, db):
-    agent, _ = make_agent(LLMError("Gemini unavailable after 3 attempts"))
+    agent, _ = make_agent(LLMError("NVIDIA unavailable after 3 attempts"))
     r = agent.handle(alice, "Where is my refund?")
     assert r.reply == LLM_UNAVAILABLE_MESSAGE and r.outcome == "escalated" and "unavailable" in r.error
     assert db.get_conversation(r.conversation_id)["error"] == r.error
@@ -94,81 +94,94 @@ def test_cannot_continue_someone_elses_conversation(make_agent, alice, ben):
         agent.handle(ben, "hello?", "CONV-doesnotexist")
 
 
-# ---- Gemini adapter (no network: fake SDK client) ----------------------------------------------
+# ---- NVIDIA NIM adapter ------------------------------------------------------------------------
 
-class FakeModels:
-    def __init__(self, *outcomes):
-        self.outcomes, self.calls = list(outcomes), 0
-
-    def generate_content(self, **_):
-        self.calls += 1
-        out = self.outcomes.pop(0)
-        if isinstance(out, Exception):
-            raise out
-        return out
+def _nvidia_response(message: dict) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": message}]})
 
 
-def gemini_with(*outcomes) -> tuple[GeminiClient, FakeModels]:
-    client = GeminiClient(Settings(_env_file=None, llm_retry_backoff_s=0, llm_max_retries=2))
-    models = FakeModels(*outcomes)
-    client._client = type("C", (), {"models": models})()
-    return client, models
+def _nvidia_client(handler, *, key="test-key", retries=0) -> NvidiaClient:
+    settings = Settings(
+        _env_file=None,
+        nvidia_api_key=key,
+        llm_retry_backoff_s=0,
+        llm_max_retries=retries,
+    )
+    return NvidiaClient(settings, httpx.Client(transport=httpx.MockTransport(handler)))
 
 
-def response(*parts: types.Part) -> types.GenerateContentResponse:
-    return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=list(parts)))])
+def test_nvidia_parses_function_calls_and_text():
+    client = _nvidia_client(lambda _: _nvidia_response({"tool_calls": [{
+        "id": "call-1",
+        "function": {"name": "get_transaction", "arguments": '{"transaction_id":"TXN-12345"}'},
+    }]}))
+    turn = client.generate("sys", [UserTurn("hi")], [])
+    assert turn.tool_calls == [ToolCall("get_transaction", {"transaction_id": "TXN-12345"}, "call-1")]
 
-
-def test_gemini_parses_function_calls_and_text():
-    client, _ = gemini_with(response(types.Part.from_function_call(name="get_transaction", args={"transaction_id": "TXN-12345"})))
-    turn = client.generate("sys", [UserTurn("hi")], [{"name": "x", "description": "d", "parameters": {"type": "object"}}])
-    assert turn.tool_calls == [ToolCall("get_transaction", {"transaction_id": "TXN-12345"})] and turn.text is None
-    client, _ = gemini_with(response(types.Part.from_text(text="Hello")))
+    client = _nvidia_client(lambda _: _nvidia_response({"content": "Hello"}))
     assert client.generate("sys", [UserTurn("hi")], []).text == "Hello"
 
 
-def test_gemini_retries_transient_errors_then_succeeds():
-    err = errors.APIError(503, {"error": {"message": "overloaded"}})
-    client, models = gemini_with(err, err, response(types.Part.from_text(text="ok")))
-    assert client.generate("sys", [UserTurn("hi")], []).text == "ok" and models.calls == 3
+def test_nvidia_retries_transient_errors_then_succeeds():
+    responses = iter([
+        httpx.Response(503, json={"error": "overloaded"}),
+        _nvidia_response({"content": "ok"}),
+    ])
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return next(responses)
+
+    client = _nvidia_client(handler, retries=1)
+    assert client.generate("sys", [UserTurn("hi")], []).text == "ok"
+    assert len(requests) == 2
 
 
-def test_gemini_gives_up_after_retries_and_on_permanent_errors():
-    transient = errors.APIError(429, {"error": {"message": "quota"}})
-    client, models = gemini_with(transient, transient, transient)
-    with pytest.raises(LLMError):
+def test_nvidia_retries_empty_responses_then_succeeds():
+    responses = iter([
+        _nvidia_response({"content": None, "tool_calls": []}),
+        _nvidia_response({"content": "ok"}),
+    ])
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return next(responses)
+
+    client = _nvidia_client(handler, retries=1)
+    assert client.generate("sys", [UserTurn("hi")], []).text == "ok"
+    assert len(requests) == 2
+
+
+def test_nvidia_does_not_retry_permanent_errors():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(400, json={"error": "bad request"})
+
+    client = _nvidia_client(handler, retries=2)
+    with pytest.raises(LLMError, match="NVIDIA API error 400"):
         client.generate("sys", [UserTurn("hi")], [])
-    assert models.calls == 3
-    client, models = gemini_with(errors.APIError(400, {"error": {"message": "bad request"}}))
-    with pytest.raises(LLMError):
+    assert len(requests) == 1
+
+
+def test_nvidia_without_credentials_escalates_instead_of_crashing():
+    settings = Settings(_env_file=None, nvidia_api_key="", llm_max_retries=0)
+    client = NvidiaClient(settings)
+    with pytest.raises(LLMError, match="NVIDIA is not configured"):
         client.generate("sys", [UserTurn("hi")], [])
-    assert models.calls == 1  # not retried
-
-
-def test_gemini_without_credentials_raises_llm_error_not_crash():
-    with pytest.raises(LLMError):
-        GeminiClient(Settings(_env_file=None)).generate("sys", [UserTurn("hi")], [])
-
-
-def test_tool_results_are_grouped_into_one_content():
-    turns = [UserTurn("q"), ModelTurn(tool_calls=[ToolCall("a", {}), ToolCall("b", {})]),
-             ToolTurn("a", {"ok": True}), ToolTurn("b", {"ok": True})]
-    contents = GeminiClient._to_contents(turns)
-    assert [c.role for c in contents] == ["user", "model", "user"] and len(contents[2].parts) == 2
 
 
 def test_knowledge_base_has_all_sections(settings):
     assert len(KnowledgeBase(settings.kb_path).chunks) == 10
 
 
-# ---- wire-level check: real SDK + real GeminiClient, only the network is faked --------------------
+# ---- wire-level round-trip: real HTTP client, mocked NVIDIA API --------------------------------
 
-def test_full_loop_over_the_gemini_wire_format(db, kb, alice):
-    """Runs the agent through the genuine google-genai request/response path against a mock HTTP transport,
-    and checks URL, auth header, tool declarations, thought-signature replay and function-response framing."""
+def test_full_loop_over_the_nvidia_wire_format(db, kb, alice):
     import json
-
-    import httpx
 
     from backend.agent import SupportAgent
 
@@ -177,30 +190,31 @@ def test_full_loop_over_the_gemini_wire_format(db, kb, alice):
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if len(requests) == 1:
-            parts = [{"functionCall": {"name": "get_transaction", "args": {"transaction_id": "TXN-12347"}},
-                      "thoughtSignature": "c2lnLTE="}]
-        else:
-            parts = [{"text": "That payment failed and no money was taken."}]
-        return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": parts},
-                                                         "finishReason": "STOP"}]})
+            return _nvidia_response({"tool_calls": [{
+                "id": "call-transaction",
+                "function": {
+                    "name": "get_transaction",
+                    "arguments": '{"transaction_id":"TXN-12347"}',
+                },
+            }]})
+        return _nvidia_response({"content": "That payment failed and no money was taken."})
 
-    settings = Settings(_env_file=None, gemini_api_key="test-key", gemini_model="gemini-3.5-flash")
-    llm = GeminiClient(settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    settings = Settings(_env_file=None, nvidia_api_key="test-key")
+    llm = NvidiaClient(settings, httpx.Client(transport=httpx.MockTransport(handler)))
     result = SupportAgent(llm, db, kb, settings).handle(alice, "What happened to TXN-12347?")
 
     assert result.reply == "That payment failed and no money was taken." and result.outcome == "answered"
     assert result.tool_calls == [{"tool": "get_transaction", "ok": True}]
     first, second = requests
-    assert first.url.path.endswith("/models/gemini-3.5-flash:generateContent")
-    assert first.headers["x-goog-api-key"] == "test-key"
+    assert first.url.path.endswith("/chat/completions")
+    assert first.headers["authorization"] == "Bearer test-key"
     body1 = json.loads(first.content)
-    declared = {d["name"] for d in body1["tools"][0]["functionDeclarations"]}
+    declared = {t["function"]["name"] for t in body1["tools"]}
     assert declared == {"get_account_info", "list_transactions", "get_transaction", "search_knowledge_base",
                         "escalate_to_human"}
-    assert "Beacon" in body1["systemInstruction"]["parts"][0]["text"]
-    assert "temperature" not in body1.get("generationConfig", {})
-    contents2 = json.loads(second.content)["contents"]
-    assert [c["role"] for c in contents2] == ["user", "model", "user"]
-    assert contents2[1]["parts"][0]["thoughtSignature"] == "c2lnLTE="  # replayed, required by Gemini 3 models
-    fr = contents2[2]["parts"][0]["functionResponse"]
-    assert fr["name"] == "get_transaction" and fr["response"]["data"]["status"] == "failed"
+    assert "Beacon" in body1["messages"][0]["content"]
+    messages = json.loads(second.content)["messages"]
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool"]
+    assert messages[2]["tool_calls"][0]["id"] == "call-transaction"
+    assert messages[3]["tool_call_id"] == "call-transaction"
+    assert json.loads(messages[3]["content"])["data"]["status"] == "failed"

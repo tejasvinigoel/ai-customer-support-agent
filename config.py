@@ -1,25 +1,20 @@
-from pathlib import Path
-
-from pydantic import SecretStr, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEV_JWT_SECRET = "dev-only-secret-change-me-0123456789"
 
 
 class Settings(BaseSettings):
-    """All runtime configuration, read from HELIX_* environment variables or .env."""
+    """Runtime configuration from .env, HELIX_* variables, and provider-specific variables."""
 
     model_config = SettingsConfigDict(env_prefix="HELIX_", env_file=".env", extra="ignore")
 
     env: str = "local"
 
-    # Gemini
-    gemini_api_key: SecretStr | None = None
-    gemini_api_key_file: str = "gemini_api_key.txt"  # used when HELIX_GEMINI_API_KEY is not set
-    gemini_model: str = "gemini-3.5-flash"  # verified with function calling; override with HELIX_GEMINI_MODEL
-    gemini_use_vertex: bool = False
-    gcp_project: str | None = None
-    gcp_location: str = "us-central1"
+    # NVIDIA NIM uses an OpenAI-compatible chat-completions API.
+    nvidia_api_key: SecretStr | None = Field(default=None, validation_alias="NVIDIA_API_KEY")
+    nvidia_model: str = Field(default="nvidia/nemotron-3.5-bolt-e4b", validation_alias="NVIDIA_MODEL")
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
     llm_timeout_s: float = 30.0
     llm_max_retries: int = 2
     llm_retry_backoff_s: float = 0.5
@@ -40,15 +35,14 @@ class Settings(BaseSettings):
     seed_path: str = "data/customers.json"
     kb_path: str = "data/knowledge_base.md"
 
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.nvidia_api_key and self.nvidia_api_key.get_secret_value().strip())
+
     @model_validator(mode="after")
-    def _load_key_from_project_file(self) -> "Settings":
-        """Treat blank credentials as unset and optionally load the legacy project key file."""
-        if self.gemini_api_key is not None and not self.gemini_api_key.get_secret_value():
-            self.gemini_api_key = None
-        if self.gemini_api_key is None and self.gemini_api_key_file:
-            path = Path(self.gemini_api_key_file)
-            if path.is_file() and (key := path.read_text().strip()):
-                self.gemini_api_key = SecretStr(key)
+    def _normalize_local_credentials(self) -> "Settings":
+        if self.nvidia_api_key is not None and not self.nvidia_api_key.get_secret_value().strip():
+            self.nvidia_api_key = None
         if self.env == "local" and not self.jwt_secret.get_secret_value():
             self.jwt_secret = SecretStr(_DEV_JWT_SECRET)
         return self
@@ -57,5 +51,5 @@ class Settings(BaseSettings):
     def _require_real_secret_outside_local(self) -> "Settings":
         secret = self.jwt_secret.get_secret_value()
         if self.env != "local" and (secret == _DEV_JWT_SECRET or len(secret) < 32):
-            raise ValueError("HELIX_JWT_SECRET must be at least 32 characters when HELIX_ENV is not 'local'")
+            raise ValueError("HELIX_JWT_SECRET must be at least 32 characters when the environment is not local")
         return self

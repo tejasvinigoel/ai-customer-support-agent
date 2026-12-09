@@ -6,6 +6,5 @@ __pycache__/
 !.env.example
 *.db
 eval_report.json
-gemini_api_key.txt
 *.pem
 *.key
