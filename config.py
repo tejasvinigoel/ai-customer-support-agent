@@ -32,6 +32,7 @@ class Settings(BaseSettings):
 
     # Data
     database_url: str = "sqlite:///helix.db"
+    seed_demo_data: bool = True
     seed_path: str = "data/customers.json"
     kb_path: str = "data/knowledge_base.md"
 
@@ -52,4 +53,9 @@ class Settings(BaseSettings):
         secret = self.jwt_secret.get_secret_value()
         if self.env != "local" and (secret == _DEV_JWT_SECRET or len(secret) < 32):
             raise ValueError("HELIX_JWT_SECRET must be at least 32 characters when the environment is not local")
+        if self.env != "local":
+            if not self.llm_configured:
+                raise ValueError("NVIDIA_API_KEY must be configured outside the local environment")
+            if self.database_url.startswith("sqlite"):
+                raise ValueError("HELIX_DATABASE_URL must use PostgreSQL outside the local environment")
         return self

@@ -135,3 +135,8 @@ def test_root_serves_the_chat_ui(make_client):
     client, _ = make_client()
     r = client.get("/")
     assert r.status_code == 200 and "text/html" in r.headers["content-type"] and "Beacon Support" in r.text
+
+
+def test_health_checks_database(make_client):
+    client, _ = make_client()
+    assert client.get("/health").json() == {"status": "ok"}

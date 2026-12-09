@@ -72,10 +72,48 @@ response checks 1.0, LLM failure rate 0.0, tool-call failure rate 0.077, p50/p95
 This is a small evaluation set, not a production accuracy guarantee. Tool-call failures include expected
 denials for cross-customer access attempts.
 
-## Deploy to Cloud Run (not yet exercised)
-```bash
-gcloud run deploy beacon-support --source . --region us-central1 \
-  --set-env-vars HELIX_ENV=prod,HELIX_DATABASE_URL=<postgres url> \
-  --set-secrets NVIDIA_API_KEY=nvidia-api-key:latest,HELIX_JWT_SECRET=helix-jwt-secret:latest
-```
-Use PostgreSQL (`psycopg`) rather than SQLite on Cloud Run, since the container filesystem is ephemeral. The login throttle is in-memory, so move it to Redis if you run more than one instance.
+## Deploy to Cloud Run
+
+The container is configured for Cloud Run, but deployment still requires a Google Cloud project and
+has not yet been exercised. Cloud SQL and Cloud Run may incur charges. Use PostgreSQL: Cloud Run's
+local filesystem is ephemeral. Production mode refuses SQLite, missing NVIDIA credentials, and weak
+JWT secrets; it also never seeds the demo customer accounts.
+
+1. Install and authenticate the Google Cloud CLI, select a project, and enable billing:
+
+   ```bash
+   gcloud auth login
+   gcloud config set project YOUR_PROJECT_ID
+   gcloud services enable run.googleapis.com sqladmin.googleapis.com secretmanager.googleapis.com \
+     cloudbuild.googleapis.com artifactregistry.googleapis.com
+   ```
+
+2. Create a Cloud SQL PostgreSQL instance and database, then store the full connection URL as a
+   Secret Manager secret named `helix-database-url`. For the Cloud SQL Unix socket, the URL format is
+   `postgresql+psycopg://USER:PASSWORD@/DATABASE?host=/cloudsql/PROJECT_ID:REGION:INSTANCE`.
+   URL-encode special characters in the username and password. Also create `nvidia-api-key` and
+   `helix-jwt-secret` secrets. Grant the Cloud Run service identity Secret Manager access and
+   Cloud SQL Client permission.
+
+3. Build and deploy from the project directory (replace the instance connection name and region):
+
+   ```bash
+   gcloud run deploy beacon-support \
+     --source . \
+     --region us-central1 \
+     --allow-unauthenticated \
+     --add-cloudsql-instances PROJECT_ID:REGION:INSTANCE \
+     --set-env-vars HELIX_ENV=prod \
+     --set-secrets HELIX_DATABASE_URL=helix-database-url:latest,NVIDIA_API_KEY=nvidia-api-key:latest,HELIX_JWT_SECRET=helix-jwt-secret:latest
+   ```
+
+   The deployer needs permission to build and deploy the service, and the Cloud Run runtime identity
+   needs access to the three secrets and the Cloud SQL instance.
+
+4. Verify the deployed service's `/health` endpoint and exercise login and chat with an account
+   provisioned in the production database. Demo credentials are intentionally not created in
+   production; add a controlled account-provisioning process before inviting users.
+
+The login throttle is in-memory, so use Redis or another shared limiter before scaling beyond one
+instance. Schema creation currently runs at startup; add a migration tool before making future
+production schema changes.

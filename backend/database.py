@@ -64,12 +64,16 @@ class Database:
             kwargs["connect_args"] = {"check_same_thread": False}
             if ":memory:" in url or url in ("sqlite://", "sqlite:///"):
                 kwargs["poolclass"] = StaticPool  # one shared in-memory DB across threads
-        self.engine = create_engine(url, **kwargs)
+        self.engine = create_engine(url, pool_pre_ping=True, **kwargs)
 
     def init(self) -> None:
         with self.engine.begin() as conn:
             for ddl in SCHEMA:
                 conn.execute(text(ddl))
+
+    def check(self) -> None:
+        with self.engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
 
     def _all(self, sql: str, **params: Any) -> list[dict[str, Any]]:
         with self.engine.connect() as conn:

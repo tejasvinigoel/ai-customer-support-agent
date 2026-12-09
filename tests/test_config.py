@@ -18,4 +18,59 @@ def test_empty_local_credentials_use_safe_defaults():
 @pytest.mark.parametrize("secret", ["", "too-short"])
 def test_production_requires_a_long_jwt_secret(secret):
     with pytest.raises(ValidationError, match="HELIX_JWT_SECRET"):
-        Settings(_env_file=None, env="prod", jwt_secret=SecretStr(secret))
+        Settings(
+            _env_file=None,
+            env="prod",
+            jwt_secret=SecretStr(secret),
+            nvidia_api_key="test-key",
+            database_url="postgresql+psycopg://user:pass@localhost/db",
+        )
+
+
+def test_production_rejects_sqlite_database():
+    with pytest.raises(ValidationError, match="HELIX_DATABASE_URL"):
+        Settings(
+            _env_file=None,
+            env="prod",
+            jwt_secret=SecretStr("s" * 40),
+            nvidia_api_key="test-key",
+        )
+
+
+def test_production_requires_nvidia_key():
+    with pytest.raises(ValidationError, match="NVIDIA_API_KEY"):
+        Settings(
+            _env_file=None,
+            env="prod",
+            jwt_secret=SecretStr("s" * 40),
+            database_url="postgresql+psycopg://user:pass@localhost/db",
+        )
+
+
+def test_production_app_does_not_seed_demo_users(monkeypatch):
+    import app as app_module
+
+    class DatabaseStub:
+        seeded = False
+
+        def __init__(self, _url):
+            pass
+
+        def init(self):
+            pass
+
+        def seed(self, *_):
+            self.seeded = True
+
+    monkeypatch.setattr(app_module, "Database", DatabaseStub)
+    settings = Settings(
+        _env_file=None,
+        env="prod",
+        jwt_secret=SecretStr("s" * 40),
+        nvidia_api_key="test-key",
+        database_url="postgresql+psycopg://user:pass@localhost/db",
+    )
+
+    application = app_module.create_app(settings)
+
+    assert application.state.db.seeded is False

@@ -22,7 +22,8 @@ def create_app(settings: Settings | None = None, llm: LLM | None = None) -> Fast
     setup_logging()
     db = Database(settings.database_url)
     db.init()
-    db.seed(settings.seed_path, hash_password)
+    if settings.env == "local" and settings.seed_demo_data:
+        db.seed(settings.seed_path, hash_password)
 
     app = FastAPI(title="Beacon Support - AI Customer Support Agent", version="0.1.0")
     app.state.settings = settings

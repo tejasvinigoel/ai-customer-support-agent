@@ -36,7 +36,8 @@ class ChatResponse(BaseModel):
 
 
 @router.get("/health")
-def health() -> dict[str, str]:
+def health(request: Request) -> dict[str, str]:
+    request.app.state.db.check()
     return {"status": "ok"}
 
 
