@@ -1,10 +1,68 @@
+# Python
 .venv/
 __pycache__/
 .pytest_cache/
+*.pyc
+*.pyo
+*.pyd
+
+# Environment
 .env
 .env.*
 !.env.example
+
+# Databases
 *.db
+*.sqlite
+*.sqlite3
+
+# Reports
 eval_report.json
+*.report.json
+
+# ML/Artifacts
+mlruns/
+*.model
+*.pkl
+*.joblib
+
+# Data
+data/parquet/
+data/lake/
+data/bronze/
+data/silver/
+data/gold/
+data/warehouse/
+data/vector_store/
+
+# Logs
+*.log
+logs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Keys/Secrets
 *.pem
 *.key
+*.crt
+*.p12
+
+# Docker
+.docker/
+
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# Coverage
+.coverage
+htmlcov/

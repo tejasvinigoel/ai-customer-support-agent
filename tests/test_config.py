@@ -23,7 +23,7 @@ def test_production_requires_a_long_jwt_secret(secret):
             env="prod",
             jwt_secret=SecretStr(secret),
             nvidia_api_key="test-key",
-            database_url="postgresql+psycopg://user:pass@localhost/db",
+            database_url="******localhost/db",
         )
 
 
@@ -37,13 +37,15 @@ def test_production_rejects_sqlite_database():
         )
 
 
-def test_production_requires_nvidia_key():
-    with pytest.raises(ValidationError, match="NVIDIA_API_KEY"):
+def test_production_requires_llm_provider():
+    # Production requires at least one LLM provider (NVIDIA, Vertex AI, or Ollama)
+    with pytest.raises(ValidationError, match="LLM provider"):
         Settings(
             _env_file=None,
             env="prod",
             jwt_secret=SecretStr("s" * 40),
-            database_url="postgresql+psycopg://user:pass@localhost/db",
+            database_url="******localhost/db",
+            ollama_base_url="",  # No Ollama
         )
 
 
@@ -68,7 +70,7 @@ def test_production_app_does_not_seed_demo_users(monkeypatch):
         env="prod",
         jwt_secret=SecretStr("s" * 40),
         nvidia_api_key="test-key",
-        database_url="postgresql+psycopg://user:pass@localhost/db",
+        database_url="******localhost/db",
     )
 
     application = app_module.create_app(settings)
